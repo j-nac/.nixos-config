@@ -2,7 +2,7 @@
   stdenv,
   lib,
   unstick,
-  fetchurl,
+  requireFile,
   unzip,
   withQuesta ? true,
   supportedDevices ? [
@@ -37,13 +37,40 @@ let
   needsAgilexCommon = lib.any (d: lib.elem d supportedDevices) agilexFamilies;
 
   version = "26.1.0.110";
-  baseUrl = "https://downloads.intel.com/akdlm/software/acdsinst/26.1/110/ib_installers";
+
+  # These used to be fetched straight off Intel's CDN. As of 2026-09 that whole
+  # host is behind Akamai bot protection: every path under
+  # downloads.intel.com/akdlm/software/acdsinst — including the Quartus *Lite*
+  # URLs nixpkgs itself still points at — answers "Access Denied" to anything
+  # that isn't a real browser, and download.altera.com does the same. So the
+  # files have to be fetched by hand once and imported into the store.
+  #
+  # ./import-installers.sh does the import and pins each one with a GC root, so
+  # a `nix-collect-garbage` can't throw away 18 GB that can no longer be
+  # re-downloaded — which is how this broke in the first place.
+  downloadPage = "https://www.altera.com/downloads/fpga-development-tools/quartus-prime-pro-edition-design-software-version-26-1-linux";
 
   # Returns { name, src } — name tracked separately because builtins.baseNameOf on a
-  # fetchurl derivation yields the hash-prefixed store basename, not the filename.
+  # requireFile derivation yields the hash-prefixed store basename, not the filename.
   fetchPkg = name: hash: {
     inherit name;
-    src = fetchurl { url = "${baseUrl}/${name}"; inherit hash; };
+    src = requireFile {
+      inherit name hash;
+      message = ''
+        Quartus Prime Pro installers can no longer be downloaded automatically:
+        Altera/Intel put the download CDN behind bot protection, so fetchurl
+        gets a 403 for every file.
+
+        Download ${name} yourself, from the "Individual Files" tab of
+          ${downloadPage}
+        (an Altera account is required), then import every installer at once with
+
+          ./quartus-prime-pro/import-installers.sh ~/Downloads
+
+        which runs `nix-store --add-fixed sha256` on each file and registers a GC
+        root for it under /nix/var/nix/gcroots/quartus-prime-pro.
+      '';
+    };
   };
 
   # SHA-256 hashes for device component .qdz files. Add entries here for new devices.
@@ -65,8 +92,17 @@ let
     (fetchPkg "QuestaSetup-${version}-linux.run"
       "sha256-79ZqW7CRTWqzm+VqKAJbbzJnBKfRA19uzQRIBj19aoo=");
 
-  # All .qdz files — copied to $TEMP for the main installer.
-  # agilex_common must be present in $TEMP or the main installer writes an empty quartus.cnf.
+  # All .qdz files. This one list serves both passes below:
+  #
+  #  1. Copied into $TEMP for the main installer — agilex_common must be present
+  #     there or the installer writes an empty quartus.cnf.
+  #  2. Unzipped directly into $out afterwards, because the main installer
+  #     silently ignores agilex_common despite it being in $TEMP, and does not
+  #     extract part2's devices/programmer/ (pgm_dev_info.pcf etc.) into
+  #     $out/devices/ either.
+  #
+  # The two lists used to be spelled out separately and were identical; keeping
+  # one avoids them drifting when a device is added to deviceFileHashes.
   components = [
     (fetchPkg "QuartusProSetup-part2-${version}.qdz"
       "sha256-fQDStWkoq4+CJsWefckZaofm603w217GefFyELMhUrs=")
@@ -80,23 +116,6 @@ let
       "No hash for device '${id}' — add it to deviceFileHashes in quartus.nix";
     fetchPkg "${id}-${version}.qdz" deviceFileHashes.${id}
   ) (lib.attrValues supportedDeviceIds);
-
-  # Device packages to extract directly via unzip (the main installer silently ignores
-  # agilex_common despite it being in $TEMP, so we extract it ourselves).
-  # part2 contains devices/programmer/ (pgm_dev_info.pcf etc.) which the main installer
-  # also does not extract into $out/devices/ — must be unzipped explicitly.
-  deviceComponents =
-    [ (fetchPkg "QuartusProSetup-part2-${version}.qdz"
-        "sha256-fQDStWkoq4+CJsWefckZaofm603w217GefFyELMhUrs=") ]
-    ++ lib.optional needsAgilexCommon
-      (fetchPkg "agilex_common-${version}.qdz"
-        "sha256-iP/AwGnSVpUFk3pqp6r920ldHQnmBaZY5SWf8XpPtAM=")
-    ++ map (
-      id:
-      assert lib.assertMsg (lib.hasAttr id deviceFileHashes)
-        "No hash for device '${id}' — add it to deviceFileHashes in quartus.nix";
-      fetchPkg "${id}-${version}.qdz" deviceFileHashes.${id}
-    ) (lib.attrValues supportedDeviceIds);
 
 in
 stdenv.mkDerivation {
@@ -138,7 +157,7 @@ stdenv.mkDerivation {
       # Note: unzip must NOT be in PATH when the main installer runs — if it is, the installer
       # detects it and changes behavior, writing an empty quartus.cnf. Use the full store path.
       chmod -R u+w $out/devices/
-      ${lib.concatMapStringsSep "\n" (pkg: "${unzip}/bin/unzip -n ${pkg.src} -d $out") deviceComponents}
+      ${lib.concatMapStringsSep "\n" (pkg: "${unzip}/bin/unzip -n ${pkg.src} -d $out") components}
 
       echo "cleaning up..."
       rm -rf $out/logs
@@ -155,7 +174,7 @@ stdenv.mkDerivation {
     '';
 
   meta = {
-    homepage = "https://fpgasoftware.intel.com";
+    homepage = "https://www.altera.com/products/development-tools/quartus";
     description = "FPGA design and simulation software (Pro Edition)";
     sourceProvenance = with lib.sourceTypes; [ binaryNativeCode ];
     license = lib.licenses.unfree;
