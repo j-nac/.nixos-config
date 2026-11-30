@@ -18,8 +18,8 @@ let
   impermanence = pinned {
     owner = "nix-community";
     repo = "impermanence";
-    rev = "7b1d382faf603b6d264f58627330f9faa5cba149";
-    sha256 = "1iip4kjrk09mnha9jhafvcg61g1d0g6pqnljzdp08zz6zk38jzyk";
+    rev = "fa627f4c8b8e92f58f58a73d99ee4e1304e64eb2";
+    sha256 = "0d5kqn1ymwwgwxf79vxvy7ywvnpc35ys5wzicgwjw2mrc5fxwi5k";
   };
   home-manager = pinned {
     owner = "nix-community";
@@ -59,6 +59,31 @@ in
     (final: prev: {
       nur = import nur-source { pkgs = prev; };
       quartus-prime-pro = prev.callPackage ./quartus-prime-pro/package.nix { };
+
+      # The nixpkgs desktop entry has no Categories line, so Plasma files
+      # LTspice under Lost & Found. Use the same categories as KiCad, which
+      # puts it in the Science menu. Drop this once nixpkgs sets them itself.
+      ltspice = prev.ltspice.overrideAttrs (old: {
+        desktopItems = map (item: item.override { categories = [ "Science" "Electronics" ]; }) old.desktopItems;
+      });
+
+      # verilator 5.052 compiles its SystemC glue as C++20, so the generated
+      # code references sc_core::sc_api_version_3_0_2_cxx202002L. nixpkgs
+      # builds systemc with -DCMAKE_CXX_STANDARD=17, which only exports
+      # ...cxx201703L, so linking the make_hello_sc example during verilator's
+      # check phase dies on an undefined reference and the rebuild fails.
+      # That version symbol is deliberate ABI poisoning upstream: the standard
+      # is baked into the name precisely so a mismatch fails at link time
+      # rather than corrupting at runtime. So the fix is to match the two, not
+      # to skip the test — a C++17 libsystemc genuinely cannot be linked
+      # against anything verilator emits.
+      #
+      # Scoped to verilator's own input rather than overriding systemc
+      # globally, since any other C++17 consumer of systemc would break the
+      # same way in reverse. Drop this once nixpkgs bumps the standard itself.
+      verilator = prev.verilator.override {
+        systemc = prev.systemc.overrideAttrs { cmakeFlags = [ "-DCMAKE_CXX_STANDARD=20" ]; };
+      };
     })
   ];
   nixpkgs.config.allowUnfree = true;
@@ -81,7 +106,6 @@ in
   ];
 
   # Impermanence and roll back
-  boot.initrd.systemd.enable = true;
   boot.initrd.systemd.services.rollback = {
     description = "Rollback BTRFS root subvolume to a pristine state";
     wantedBy = [ "initrd.target" ];
@@ -121,6 +145,21 @@ in
       # Note: rm -rf does NOT work on BTRFS subvolumes; use the function above.
       for old in $(find /btrfs_tmp/old_roots/ -maxdepth 1 -mindepth 1 -mtime +30); do
           delete_subvolume_recursively "$old"
+      done
+
+      # old_roots is kept as a safety net for files that should have been
+      # persisted, not for scratch data. Without this, caches, /tmp, trash and
+      # the Klipper clipboard history all stayed readable for another 30 days.
+      # Empty the directories rather than deleting them: removing a top-level
+      # entry bumps the old root's own mtime, and that is what -mtime +30 above
+      # reads.
+      # `|| true` because a failure here must not abort the rollback (set -e).
+      for old in /btrfs_tmp/old_roots/*; do
+          find "$old/tmp" "$old/var/tmp" \
+              "$old/home/j-nac/.cache" \
+              "$old/home/j-nac/.local/share/Trash" \
+              "$old/home/j-nac/.local/share/klipper" \
+              -mindepth 1 -delete 2>/dev/null || true
       done
 
       if [[ ! -e /btrfs_tmp/root-blank ]]; then
@@ -193,8 +232,6 @@ in
         { directory = ".local/share/kwalletd"; mode = "0700"; }
         ".local/share/direnv"
         ".mozilla/firefox/default"
-        ".cache/mozilla"
-        ".cache/p10k"
         ".config/onedrive"
         ".config/discord"
         ".config/Slack"
@@ -208,6 +245,10 @@ in
         ".local/share/containers"
         ".local/share/kicad"
         ".claude"
+        # Antigravity CLI (agy) state: settings and saved login token under
+        # antigravity-cli/, plus the shared config/ (MCP servers, skills,
+        # workflows, plugins). 0700 since it holds the auth token.
+        { directory = ".gemini"; mode = "0700"; }
         { directory = ".rustup"; user = "j-nac"; group = "users"; mode = "0755"; }
         { directory = ".cargo"; user = "j-nac"; group = "users"; mode = "0755"; }
         ".local/share/PrismLauncher"
@@ -239,6 +280,26 @@ in
     };
   };
 
+  # The rollback only resets the root subvolume, so scratch data living inside
+  # persisted paths outlives it and has to be removed here instead.
+  #   - Trash: the home trash is on root, but ~/Downloads and friends are bind
+  #     mounts from the persist subvolume (a different st_dev), so deleting from
+  #     them goes to a .Trash-1000 at the top of that mount, which never cleared.
+  #   - Electron apps keep their caches and logs next to their logins and
+  #     settings under ~/.config, so those directories can't simply go unpersisted.
+  #   - /persist/home/j-nac/.cache is no longer bind mounted anywhere; this
+  #     clears what was left there.
+  # `!` limits these to real boots: systemd-tmpfiles-resetup, which runs on
+  # nixos-rebuild switch, doesn't pass --boot, and neither does anything run on
+  # resume from hibernation.
+  systemd.tmpfiles.rules = map (path: "R! \"/persist/home/j-nac/${path}\"") [
+    ".cache"
+    "*/.Trash-1000"
+    ".[!.]*/.Trash-1000"
+    ".config/{Code,Slack,discord,obsidian}/{Cache,Code Cache,GPUCache,DawnGraphiteCache,DawnWebGPUCache,logs}"
+    ".config/Code/{CachedData,CachedExtensionVSIXs}"
+  ];
+
   # Hibernation. By-UUID rather than /dev/nvme0n1p2: if enumeration ever shifts,
   # a kernel-name resume= fails silently and the hibernated session is lost.
   boot.resumeDevice = "/dev/disk/by-uuid/fc243fb2-2abb-4a9b-a07f-ee008ececf2f";
@@ -260,6 +321,11 @@ in
   services.xserver.enable = true;
   services.displayManager.sddm.enable = true;
   services.desktopManager.plasma6.enable = true;
+  # plasma6 turns this on by default, which installs Akonadi plus KMail (and
+  # ktnef, which ships inside the kmail package), Kontact and Merkuro. None of
+  # them are used, and with all three off only the bare Akonadi server is left,
+  # so disable the whole thing rather than the apps individually.
+  programs.kde-pim.enable = false;
 
   services.printing.enable = true;
   services.printing.drivers = [ pkgs.hplip ];
@@ -271,6 +337,17 @@ in
   environment.etc."pkcs11/modules/opensc.module".text = ''
     module: ${pkgs.opensc}/lib/onepin-opensc-pkcs11.so
   '';
+
+  # DoD PKI roots (Root CA 3-6) plus their ID/EMAIL/SW/DERILITY intermediates,
+  # converted from DoD's PKCS#7 bundle v5.14 (dl.dod.cyber.mil, unclass-certificates_pkcs7_DoD.zip).
+  # .mil servers often don't send their intermediates, so the whole chain goes
+  # in, not only the roots. It's kept in the repo because DoD republishes that
+  # zip at the same URL, so a fetchurl hash would break on the next release.
+  # nixpkgs links NSS's libnssckbi to p11-kit-trust, which means Firefox reads
+  # this system store as well. Nothing extra is needed in the browser.
+  security.pki.certificateFiles = [ ./cac/dod-certs-v5.14.pem ];
+
+  services.udev.packages = with pkgs; [ picotool openocd stlink probe-rs-tools ];
 
   services.pipewire = {
     enable = true;
@@ -306,8 +383,14 @@ in
   # (TAG+="uaccess" was tried first but is unreliable here: logind doesn't grant the ACL
   # at boot/hotplug because the graphical session isn't the seat0 session.)
   # 0660 + GROUP="users" gets the same result as 0666 without world-write.
+  # TI XDS110 debug probe on LaunchPads (0451:bef3 app mode, 0451:bef4 bootloader).
+  # probe-rs-tools' bundled rules don't list it, so probe-rs saw it as "inaccessible".
+  # Its CMSIS-DAP interface is v1 (HID), so probe-rs talks through /dev/hidrawN, which
+  # needs its own rule on top of the raw USB node.
   services.udev.extraRules = ''
     SUBSYSTEM=="usb", ATTR{idVendor}=="09fb", MODE="0660", GROUP="users"
+    SUBSYSTEM=="usb", ATTR{idVendor}=="0451", ATTR{idProduct}=="bef[34]", MODE="0660", GROUP="users"
+    KERNEL=="hidraw*", ATTRS{idVendor}=="0451", ATTRS{idProduct}=="bef[34]", MODE="0660", GROUP="users"
   '';
 
   hardware.graphics.enable = true;
@@ -334,7 +417,7 @@ in
   users.mutableUsers = false;
   users.users.j-nac = {
     isNormalUser = true;
-    extraGroups = [ "wheel" "networkmanager" "podman" "libvirtd" "lp" "scanner" ];
+    extraGroups = [ "wheel" "networkmanager" "podman" "libvirtd" "lp" "scanner" "dialout" ];
     shell = pkgs.zsh;
     # mkpasswd -m sha-512 > j-nac_hash.txt
     hashedPasswordFile = "/persist/etc/nixos-passwords/j-nac_hash.txt";
@@ -349,10 +432,11 @@ in
       keepassxc
       discord
       slack
-      ghidra-bin
+      ghidra
       gh
       meslo-lgs-nf
       claude-code
+      antigravity-cli
       python314
       texliveFull
       ruby
@@ -392,13 +476,21 @@ in
       poppler-utils
       opensc
       nssTools
+      pcsc-tools        # pcsc_scan: confirms the reader and card are seen
       bulletty
       imagemagick
       ffmpeg
       spotdl
       remmina
+      renode
+      cliamp
+      wordcraft
     ];
     programs = {
+      direnv = {
+        enable = true;
+        nix-direnv.enable = true;
+      };
       zsh = {
         enable = true;
         autosuggestion.enable = true;
@@ -435,6 +527,11 @@ in
       firefox = {
         enable = true;
         nativeMessagingHosts = [ pkgs.kdePackages.plasma-browser-integration ];
+        # Firefox ignores /etc/pkcs11/modules, so the CAC module gets registered
+        # here instead. Use the onepin build, the same one as the system module:
+        # it takes the PIN once for both the auth and signing certificates.
+        policies.SecurityDevices.Add."CAC (OpenSC)" =
+          "${pkgs.opensc}/lib/onepin-opensc-pkcs11.so";
         profiles.default = {
           name = "default";
           path = "default";
@@ -470,6 +567,7 @@ in
           "C_Cpp.intelliSenseEngine" = "disabled";
           "git.confirmSync" = false;
           "git.autofetch" = true;
+          "dev.containers.dockerPath" = "podman";
 
           # Workspace trust never survives a restart here. VS Code keeps the
           # trusted-folder list in globalStorage/state.vscdb under
@@ -573,6 +671,9 @@ in
           tamasfe.even-better-toml
           gruntfuggly.todo-tree
           mshr-h.veriloghdl
+          zhwu95.riscv
+          ms-vscode-remote.remote-containers
+          mkhl.direnv
         ];
       };
       git = {
@@ -647,6 +748,14 @@ in
           ${config.home.file."${config.xdg.configHome}/Code/User/settings.json".source} \
           ${lib.escapeShellArg "${config.xdg.configHome}/Code/User/settings.json"}
       '';
+    # gpg-agent is on (for SSH), and its scdaemon ships an internal CCID
+    # driver that claims the USB reader directly. After any gpg call it holds
+    # the reader, pcscd can't open it, and OpenSC/Firefox report "no reader".
+    # Send scdaemon through pcscd instead, in shared mode.
+    home.file.".gnupg/scdaemon.conf".text = ''
+      disable-ccid
+      pcsc-shared
+    '';
     home.sessionPath = [ "$HOME/.cargo/bin" ];
     home.stateVersion = "25.11";
   };

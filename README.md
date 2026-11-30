@@ -44,6 +44,25 @@ find /etc/nixos -maxdepth 1 -xtype l
 Note that `j-nac_hash.txt` lives in `/persist/etc/nixos-passwords/`, not here —
 if a copy shows up in `/etc/nixos`, it is a leftover and can be removed.
 
+## What gets cleared on boot
+
+The rollback resets the root subvolume, which covers `/tmp`, `/var/tmp`,
+`~/.cache` and `~/.local/share/Trash`. Two things needed more than that:
+
+- **Scratch data inside persisted paths.** Files deleted from a bind-mounted
+  directory such as `~/Downloads` go to a `.Trash-1000` at the top of that mount,
+  on the persist subvolume, rather than the home trash. Electron apps also keep
+  their caches beside their logins in `~/.config`. `systemd.tmpfiles.rules`
+  removes both. The rules are boot-only, so neither `nixos-rebuild switch` nor
+  resuming from hibernation touches them. Add new Electron apps to the rule.
+- **`old_roots`.** The 30 days of old roots stay as a way to recover anything that
+  should have been persisted, but the rollback empties `/tmp`, `/var/tmp`,
+  `~/.cache`, the trash and the Klipper history in them first.
+
+Some regenerable data stays persisted because rebuilding it on every boot costs
+more than keeping it: the Baloo index, Steam's shader cache, `~/.cargo/registry`
+and container images.
+
 ## VS Code extensions
 
 Extensions are declared in `configuration.nix`; home-manager symlinks each one

@@ -66,14 +66,7 @@ buildFHSEnv rec {
   multiArch = withQuesta;
 
   multiPkgs =
-    pkgs:
-    with pkgs;
-    let
-      freetype = pkgs.freetype.override { libpng = libpng12; };
-      fontconfig = pkgs.fontconfig.override { inherit freetype; };
-      libxft = pkgs.libxft.override { inherit freetype fontconfig; };
-    in
-    [
+    pkgs: with pkgs; [
       libxml2
       ncurses5
       unixodbc
